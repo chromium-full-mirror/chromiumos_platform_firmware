@@ -18,6 +18,7 @@ import pprint
 import shutil
 import struct
 import sys
+import types
 from typing import Iterable, List
 import unittest
 from unittest import mock
@@ -166,6 +167,95 @@ class ConfigParserTestUnit(cros_test_lib.TestCase):
         self.assertEqual(
             conf.get_firmware_configs_by_device(), firmware_configs_by_device
         )
+
+    @staticmethod
+    def _wrap_proto_message(parsed, fingerprint_firmware, pdc_firmware):
+        """Returns a message wrapper exposing optional FPMCU/PDC submessages."""
+        return types.SimpleNamespace(
+            model=parsed.model,
+            signing=parsed.signing,
+            ap_firmware=parsed.ap_firmware,
+            ec_firmware=parsed.ec_firmware,
+            ap_firmware_for_ec_rw=parsed.ap_firmware_for_ec_rw,
+            fingerprint_firmware=fingerprint_firmware,
+            pdc_firmware=pdc_firmware,
+        )
+
+    def test_parse_textproto_config_with_fpmcu_and_pdc(self):
+        """Test parsing fingerprint_firmware and pdc_firmware payloads."""
+        fpmcu_uri = "gs://path/Fpmcu.12345.123.0.tbz2"
+        fpmcu_sha256 = "3" * 64
+        pdc_uri = "gs://path/Pdc.12345.123.0.tbz2"
+        pdc_sha256 = "4" * 64
+        orig_parse = config_parser.text_format.Parse
+
+        def _parse_with_payloads(text, message):
+            parsed = orig_parse(text, message)
+            return self._wrap_proto_message(
+                parsed,
+                config_parser.ImageUriSource(fpmcu_uri, fpmcu_sha256),
+                config_parser.ImageUriSource(pdc_uri, pdc_sha256),
+            )
+
+        with mock.patch.object(
+            config_parser.text_format,
+            "Parse",
+            side_effect=_parse_with_payloads,
+        ):
+            conf = config_parser.parse_textproto_config(
+                "test/config_textproto/"
+            )
+
+        info = conf.get_firmware_info()
+        expected_fpmcu = config_parser.ImageUriSource(fpmcu_uri, fpmcu_sha256)
+        expected_pdc = config_parser.ImageUriSource(pdc_uri, pdc_sha256)
+        self.assertEqual(info["first"].fpmcu_image_source, expected_fpmcu)
+        self.assertEqual(info["first"].pdc_image_source, expected_pdc)
+        self.assertEqual(
+            info["first-variant"].fpmcu_image_source, expected_fpmcu
+        )
+        self.assertEqual(info["first-variant"].pdc_image_source, expected_pdc)
+
+    def test_parse_textproto_config_custom_label_payload_mismatch(self):
+        """Test custom label mismatch on FPMCU and PDC image sources."""
+        orig_parse = config_parser.text_format.Parse
+
+        for proto_field, info_field in (
+            ("fingerprint_firmware", "fpmcu_image_source"),
+            ("pdc_firmware", "pdc_image_source"),
+        ):
+            with self.subTest(field=info_field):
+
+                def _parse_with_mismatch(
+                    text, message, target_field=proto_field
+                ):
+                    parsed = orig_parse(text, message)
+                    mismatch = config_parser.ImageUriSource(
+                        f"gs://path/{parsed.model}_{target_field}.tbz2",
+                        "3" * 64,
+                    )
+                    return self._wrap_proto_message(
+                        parsed,
+                        (
+                            mismatch
+                            if target_field == "fingerprint_firmware"
+                            else None
+                        ),
+                        mismatch if target_field == "pdc_firmware" else None,
+                    )
+
+                with mock.patch.object(
+                    config_parser.text_format,
+                    "Parse",
+                    side_effect=_parse_with_mismatch,
+                ):
+                    with self.assertRaisesRegex(
+                        config_parser.ConfigParserError,
+                        f"On {info_field} field",
+                    ):
+                        config_parser.parse_textproto_config(
+                            "test/config_textproto/"
+                        )
 
 
 class ModuleTestUnit(cros_test_lib.TestCase):

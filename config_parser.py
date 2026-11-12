@@ -58,6 +58,8 @@ class FirmwareUpdateInfo:
         ap_rw_image_source: URI used to obtain AP firmware RW image.
         ec_image_source: URI used to obtain the EC firmware image.
         ec_rw_image_source: URI used to obtain the EC RW firmware image.
+        fpmcu_image_source: URI used to obtain the FPMCU firmware image.
+        pdc_image_source: URI used to obtain the PDC firmware image.
         key_id: Key ID used to sign firmware for this device (e.g. "BRYAA").
         brand_code: Uniquely identifies a given brand (see go/chromeos-rlz).
         have_image: True if this base_device have dedicate image.
@@ -82,6 +84,9 @@ class FirmwareUpdateInfo:
     brand_code: str
 
     have_image: bool
+
+    fpmcu_image_source: ImageUriSource = ImageUriSource("")
+    pdc_image_source: ImageUriSource = ImageUriSource("")
 
     main_rw_a_hash: str = ""
 
@@ -109,6 +114,8 @@ class CrOSConfig:
                 cros_firmware_info.ec_rw_image_uri
             ),
             ap_image_for_ec_rw_source=ImageUriSource(""),
+            fpmcu_image_source=ImageUriSource(""),
+            pdc_image_source=ImageUriSource(""),
             key_id=cros_firmware_info.key_id,
             brand_code=cros_firmware_info.brand_code,
             have_image=cros_firmware_info.have_image,
@@ -158,6 +165,8 @@ class TextprotoConfig:
             ap_firmware = message.ap_firmware
             ec_firmware = message.ec_firmware
             ap_firmware_for_ec_rw = message.ap_firmware_for_ec_rw
+            fpmcu_firmware = getattr(message, "fingerprint_firmware", None)
+            pdc_firmware = getattr(message, "pdc_firmware", None)
 
             ap_build_target = ap_firmware.ro_firmware.uri
             ap_build_target = (
@@ -191,6 +200,16 @@ class TextprotoConfig:
                 ap_image_for_ec_rw_source=ImageUriSource(
                     ap_firmware_for_ec_rw.uri, ap_firmware_for_ec_rw.sha256
                 ),
+                fpmcu_image_source=(
+                    ImageUriSource(fpmcu_firmware.uri, fpmcu_firmware.sha256)
+                    if fpmcu_firmware is not None
+                    else ImageUriSource("")
+                ),
+                pdc_image_source=(
+                    ImageUriSource(pdc_firmware.uri, pdc_firmware.sha256)
+                    if pdc_firmware is not None
+                    else ImageUriSource("")
+                ),
                 brand_code=signing.brand_code,
             )
             self.firmware_info[device] = info
@@ -202,6 +221,8 @@ class TextprotoConfig:
             "ec_image_source",
             "ec_rw_image_source",
             "ap_image_for_ec_rw_source",
+            "fpmcu_image_source",
+            "pdc_image_source",
         ]
 
         for device, info in self.firmware_info.items():
