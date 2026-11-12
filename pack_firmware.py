@@ -67,6 +67,7 @@ FPMCU = "FPMCU"
 EC_RW_FMAP_SECTION_NAME = "EC_MAIN_A"
 EC_ZEPHYR_RW_FMAP_SECTION_NAME = "ZEPHYR_RW"
 EC_RW_CBFS_NAME = "ecrw"
+PDC_CBFS_NAME = "pdcfw.bin"
 IMG_DIR = "images"
 
 
@@ -130,6 +131,7 @@ class FirmwareVersions:
 # File names in firmware tarball
 EC_IMAGE = "ec.bin"
 FPMCU_IMAGE = "fpmcu.bin"
+PDC_IMAGE = "pdc.bin"
 EC_CONFIG = "ec.config"
 EC_COMPONENT_MANIFEST = "component_manifest.json"
 
@@ -166,6 +168,7 @@ class FirmwareSource:
         ap_for_ec_rw: ImageSource for the AP firmware containing EC RW.
         ec_component: ImageSource for the EC component manifest.
         fpmcu: ImageSource for the RO FPMCU firmware.
+        pdc: ImageSource for the PDC firmware.
     """
 
     ap: ImageSource
@@ -175,6 +178,7 @@ class FirmwareSource:
     ap_for_ec_rw: Optional[ImageSource] = None
     ec_component: Optional[ImageSource] = None
     fpmcu: Optional[ImageSource] = None
+    pdc: Optional[ImageSource] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -444,6 +448,17 @@ class FirmwarePacker:
             "--ec_rw_image",
             type="str_path",
             help="Path of input Embedded Controller RW firmware image",
+        )
+        parser.add_argument(
+            "--pdc_image",
+            type="str_path",
+            help="Path of input PDC firmware image",
+        )
+        parser.add_argument(
+            "--pdc_cbfs_name",
+            type=str,
+            default=PDC_CBFS_NAME,
+            help="CBFS filename for PDC firmware inside AP (must end in .bin).",
         )
         parser.add_argument(
             "-o", "--output", type="str_path", help="Path of output filename"
@@ -858,6 +873,20 @@ class FirmwarePacker:
         else:
             self._extract_ec_rw_using_cbfs(fname, EC_RW_CBFS_NAME, ecrw_fname)
 
+    def _futility_swap_cbfs_cmd(self, ap_fname):
+        """Return base command for invoking `futility swap_cbfs_file`."""
+        cmd = ["futility", "swap_cbfs_file", "-i", ap_fname]
+        # futility finds the devkeys only where the SDK installs them.
+        if not cros_build_lib.IsInsideChroot():
+            cmd += [
+                "--keyset",
+                Path(self._script_base).resolve().parent
+                / "vboot_reference"
+                / "tests"
+                / "devkeys",
+            ]
+        return cmd
+
     def _swap_ec_rw_in_ap(
         self, ap_fname, ec_fname, source_ap_fname, ec_config_fname
     ):
@@ -871,16 +900,7 @@ class FirmwarePacker:
                 be added to AP RW to replace the existing EC RW in AP.
             ec_config_fname: Filename of EC RW config, to be added to AP RW.
         """
-        cmd = ["futility", "swap_cbfs_file", "-i", ap_fname]
-        # futility finds the devkeys only where the SDK installs them.
-        if not cros_build_lib.IsInsideChroot():
-            cmd += [
-                "--keyset",
-                Path(self._script_base).resolve().parent
-                / "vboot_reference"
-                / "tests"
-                / "devkeys",
-            ]
+        cmd = self._futility_swap_cbfs_cmd(ap_fname)
         if ec_fname:
             if not ec_config_fname:
                 raise PackError("ec.config is required for swapping EC RW!")
@@ -888,6 +908,22 @@ class FirmwarePacker:
             cmd += ["--ec_config", ec_config_fname]
         else:
             cmd += ["-a", source_ap_fname]
+        cros_build_lib.dbg_run(cmd, capture_output=True, cwd=self._tmpdir)
+
+    def _inject_pdc_in_ap(self, ap_fname, pdc_fname, cbfs_name=PDC_CBFS_NAME):
+        """Inject a PDC firmware payload and hash into AP CBFS via futility.
+
+        Args:
+            ap_fname: Filename of AP image to be modified.
+            pdc_fname: Filename of PDC firmware payload to inject.
+            cbfs_name: CBFS filename for the PDC payload (must end with .bin).
+        """
+        if not cbfs_name.endswith(".bin") or not cbfs_name[:-4]:
+            raise PackError(
+                f"PDC CBFS name {cbfs_name!r} must be a non-empty '.bin' name."
+            )
+        cmd = self._futility_swap_cbfs_cmd(ap_fname)
+        cmd += ["-p", f"{cbfs_name}:{pdc_fname}"]
         cros_build_lib.dbg_run(cmd, capture_output=True, cwd=self._tmpdir)
 
     def _merge_ec_file(self, ec_fname, ec_rw_section_fname, check_size=False):
@@ -1001,6 +1037,13 @@ class FirmwarePacker:
             ap_ecrw_id = fw_source.ap_for_ec_rw.firmware_ids.rw_id
             ap_ecrw_version = str(self._extract_ap_version(ap_ecrw_id))
             self._swap_ec_rw_in_ap(merged_file, None, source_ap_fname, None)
+        if fw_source.pdc:
+            pdc_cbfs_name = (
+                self._args.pdc_cbfs_name if self._args else PDC_CBFS_NAME
+            )
+            self._inject_pdc_in_ap(
+                merged_file, fw_source.pdc.file, pdc_cbfs_name
+            )
         if ap_rw:
             self._copy_timestamp(ap_rw.file, merged_file)
 
@@ -1706,7 +1749,9 @@ class FirmwarePacker:
             real_path = fname_template.replace("BUILD_TARGET", build_target)
             if not os.path.exists(real_path):
                 return None
-            firmware_ids = self._extract_firmware_ids(real_path)
+            firmware_ids = (
+                self._extract_firmware_ids(real_path) if extract_fwid else None
+            )
             ec_config_path = None
             if extract_ec_config:
                 ec_config_path = Path(
@@ -1891,9 +1936,18 @@ class FirmwarePacker:
             if self._args.bundle_fpmcu
             else None
         )
+        pdc = self._extract_file(
+            "pdc",
+            self._args.pdc_image,
+            firmware.pdc_image_source,
+            dirname,
+            fname=PDC_IMAGE,
+            extract_fwid=False,
+            required=False,
+        )
 
         return FirmwareSource(
-            ap, ap_rw, ec, ec_rw, ap_for_ec_rw, ec_comp, fpmcu
+            ap, ap_rw, ec, ec_rw, ap_for_ec_rw, ec_comp, fpmcu, pdc
         )
 
     def _check_firmware_ids(
@@ -2234,7 +2288,8 @@ class FirmwarePacker:
             model_details = collections.OrderedDict()
 
             image_args = [args.ap_image, args.ec_image]
-            if any(image_args) and not args.local:
+            local_only_args = [*image_args, args.pdc_image]
+            if any(local_only_args) and not args.local:
                 raise PackError("Cannot use -b/-p/-e with -m")
             if args.local and not any(image_args):
                 raise PackError("Must provide one of -b, -e, -p with -l")

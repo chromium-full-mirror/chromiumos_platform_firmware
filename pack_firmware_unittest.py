@@ -1352,6 +1352,185 @@ class TestUnit(cros_test_lib.MockTempDirTestCase):
         )
         self.packer._remove_tmpdirs()
 
+    def test_inject_pdc_in_ap_inside_and_outside_sdk(self):
+        """Check _inject_pdc_in_ap invokes futility swap_cbfs_file -p."""
+        devkeys = pathlib.Path.cwd().parent / "vboot_reference/tests/devkeys"
+        with (
+            mock.patch.object(
+                pack_firmware.cros_build_lib,
+                "IsInsideChroot",
+                return_value=True,
+            ),
+            cros_test_lib.RunCommandMock() as rc,
+        ):
+            rc.AddCmdResult(
+                partial_mock.ListRegex("futility swap_cbfs_file"), returncode=0
+            )
+            self.packer._inject_pdc_in_ap("ap.bin", "pdc.bin")
+            rc.assertCommandContains(
+                [
+                    "futility",
+                    "swap_cbfs_file",
+                    "-i",
+                    "ap.bin",
+                    "-p",
+                    "pdcfw.bin:pdc.bin",
+                ]
+            )
+
+        with (
+            mock.patch.object(
+                pack_firmware.cros_build_lib,
+                "IsInsideChroot",
+                return_value=False,
+            ),
+            cros_test_lib.RunCommandMock() as rc,
+        ):
+            rc.AddCmdResult(
+                partial_mock.ListRegex("futility swap_cbfs_file"), returncode=0
+            )
+            self.packer._inject_pdc_in_ap(
+                "ap.bin", "pdc.bin", cbfs_name="pdc_rts5453.bin"
+            )
+            rc.assertCommandContains(
+                [
+                    "futility",
+                    "swap_cbfs_file",
+                    "-i",
+                    "ap.bin",
+                    "--keyset",
+                    devkeys,
+                    "-p",
+                    "pdc_rts5453.bin:pdc.bin",
+                ]
+            )
+
+        for bad_name in ("pdcfw", ".bin"):
+            with self.assertRaisesRegex(
+                pack_firmware.PackError, "non-empty '.bin' name"
+            ):
+                self.packer._inject_pdc_in_ap("ap.bin", "pdc.bin", bad_name)
+
+    def test_merge_ap_firmware_injects_pdc_before_copy_timestamp(self):
+        """Verify _merge_ap_firmware injects PDC before copying RW timestamp."""
+        ap_file = os.path.join(self.tempdir, "ap.bin")
+        ap_rw_file = os.path.join(self.tempdir, "ap_rw.bin")
+        pdc_file = os.path.join(self.tempdir, "pdc.bin")
+        merge_dir = os.path.join(self.tempdir, "merge")
+        osutils.SafeMakedirs(merge_dir)
+        osutils.WriteFile(ap_file, b"ap-ro", mode="wb")
+        osutils.WriteFile(ap_rw_file, b"ap-rw", mode="wb")
+        osutils.WriteFile(pdc_file, b"pdc-payload", mode="wb")
+        self.packer._args = self.packer.parse_args(
+            ["-q", "--pdc_cbfs_name", "pdc_custom.bin"]
+        )
+        fw_source = pack_firmware.FirmwareSource(
+            ap=pack_firmware.ImageSource(
+                file=ap_file,
+                uri_version=pack_firmware.FirmwareVersion(1, 0, 0),
+                firmware_ids=pack_firmware.FirmwareIds(
+                    "Google_Reef.1.0.0", "Google_Reef.1.0.0"
+                ),
+                remote_image_uri_source=None,
+            ),
+            ap_rw=pack_firmware.ImageSource(
+                file=ap_rw_file,
+                uri_version=pack_firmware.FirmwareVersion(1, 1, 0),
+                firmware_ids=pack_firmware.FirmwareIds(
+                    "Google_Reef.1.1.0", "Google_Reef.1.1.0"
+                ),
+                remote_image_uri_source=None,
+            ),
+            ec=None,
+            pdc=pack_firmware.ImageSource(
+                file=pdc_file,
+                uri_version=None,
+                firmware_ids=None,
+                remote_image_uri_source=None,
+            ),
+        )
+        events = []
+
+        with (
+            mock.patch.object(
+                self.packer,
+                "_merge_ap_file",
+                side_effect=lambda *_args: events.append("merge_ap"),
+            ),
+            mock.patch.object(
+                self.packer,
+                "_inject_pdc_in_ap",
+                side_effect=lambda _ap, pdc, name: events.append(
+                    ("inject_pdc", pdc, name)
+                ),
+            ),
+            mock.patch.object(
+                self.packer,
+                "_copy_timestamp",
+                side_effect=lambda *_args: events.append("copy_ts"),
+            ),
+        ):
+            result = self.packer._merge_ap_firmware(
+                fw_source,
+                pack_firmware.EcRwSource.TWO_SOURCES,
+                "reef",
+                merge_dir,
+            )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(
+            events,
+            [
+                "merge_ap",
+                ("inject_pdc", pdc_file, "pdc_custom.bin"),
+                "copy_ts",
+            ],
+        )
+
+    def test_extract_firmware_with_local_pdc(self):
+        """Verify _extract_firmware extracts local PDC without reading FWID."""
+        pdc_file = os.path.join(self.tempdir, "pdc.bin")
+        osutils.WriteFile(pdc_file, b"raw-pdc", mode="wb")
+        self.packer._args = self.packer.parse_args(
+            ["-q", "-l", "--pdc_image", pdc_file]
+        )
+        empty_src = config_parser.ImageUriSource("")
+        fw = config_parser.FirmwareUpdateInfo(
+            device="reef",
+            base_device="reef",
+            ap_build_target="reef",
+            ec_build_target="reef",
+            ap_image_source=empty_src,
+            ap_rw_image_source=empty_src,
+            ec_image_source=empty_src,
+            ec_rw_image_source=empty_src,
+            ap_image_for_ec_rw_source=empty_src,
+            key_id="REEF",
+            brand_code="REEF",
+            have_image=True,
+        )
+        with mock.patch.object(
+            self.packer,
+            "_extract_firmware_ids",
+            side_effect=AssertionError("PDC must not extract FWID"),
+        ):
+            fw_source = self.packer._extract_firmware(fw, self.tempdir)
+
+        self.assertIsNotNone(fw_source.pdc)
+        self.assertEqual(fw_source.pdc.file, pdc_file)
+        self.assertIsNone(fw_source.pdc.firmware_ids)
+
+    def test_start_rejects_pdc_image_without_local(self):
+        """Verify --pdc_image requires --local in start()."""
+        with (
+            mock.patch.object(self.packer, "_ensure_command"),
+            mock.patch.object(os.path, "exists", return_value=True),
+        ):
+            with self.assertRaisesRegex(
+                pack_firmware.PackError, "Cannot use -b/-p/-e with -m"
+            ):
+                self.packer.start(["-o", self.output, "--pdc_image", "pdc.bin"])
+
 
 if __name__ == "__main__":
     unittest.main(module=__name__)
