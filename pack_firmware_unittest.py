@@ -1531,6 +1531,216 @@ class TestUnit(cros_test_lib.MockTempDirTestCase):
             ):
                 self.packer.start(["-o", self.output, "--pdc_image", "pdc.bin"])
 
+    def test_merge_fpmcu_firmware_missing_ro_raises(self):
+        """Verify _merge_fpmcu_firmware raises PackError when RO is missing."""
+        fw_ids = pack_firmware.FirmwareIds(
+            "buccaneer-15709.72.0", "buccaneer-15709.73.0"
+        )
+        fpmcu_rw = pack_firmware.ImageSource("fpmcu_rw.bin", None, fw_ids, None)
+        fw_source = pack_firmware.FirmwareSource(
+            ap=None, ap_rw=None, ec=None, fpmcu=None, fpmcu_rw=fpmcu_rw
+        )
+        with self.assertRaisesRegex(
+            pack_firmware.PackError, r"Need FPMCU \(RO\) image"
+        ):
+            self.packer._merge_fpmcu_firmware(fw_source, self.tempdir, "fpmcu")
+
+    def test_merge_fpmcu_firmware_rw_fw_and_ec_rw(self):
+        """Verify _merge_fpmcu_firmware handles RW_FW, EC_RW, and size."""
+        self.packer._tmpdir = self.packer._create_tmp_dir()
+        self.addCleanup(self.packer._remove_tmpdirs)
+
+        def _make_source(ro_path, rw_path):
+            ro_ids = pack_firmware.FirmwareIds(
+                "buccaneer-15709.72.0", "buccaneer-15709.72.0"
+            )
+            rw_ids = pack_firmware.FirmwareIds(
+                "buccaneer-15709.73.0", "buccaneer-15709.73.0"
+            )
+            return pack_firmware.FirmwareSource(
+                ap=None,
+                ap_rw=None,
+                ec=None,
+                fpmcu=pack_firmware.ImageSource(ro_path, None, ro_ids, None),
+                fpmcu_rw=pack_firmware.ImageSource(rw_path, None, rw_ids, None),
+            )
+
+        def _write_pair(tag):
+            ro_path = os.path.join(self.tempdir, f"ro_{tag}.bin")
+            rw_path = os.path.join(self.tempdir, f"rw_{tag}.bin")
+            osutils.WriteFile(ro_path, b"\x00" * 16, mode="wb")
+            osutils.WriteFile(rw_path, b"\x11" * 8, mode="wb")
+            return _make_source(ro_path, rw_path)
+
+        def _fake_extract(payload):
+            return lambda _src, _sec, dst: osutils.WriteFile(
+                dst, payload, mode="wb"
+            )
+
+        for sec_name in ("RW_FW", "EC_RW"):
+            with self.subTest(section=sec_name):
+                fw_source = _write_pair(sec_name)
+                fmap = {sec_name: pack_firmware.Section(offset=4, size=8)}
+                with (
+                    mock.patch.object(
+                        self.packer, "_get_fmap", return_value=fmap
+                    ),
+                    mock.patch.object(
+                        self.packer,
+                        "_extract_fmap_section",
+                        side_effect=_fake_extract(b"NEW_DATA"),
+                    ),
+                ):
+                    result = self.packer._merge_fpmcu_firmware(
+                        fw_source, self.packer._create_tmp_dir(), "reef"
+                    )
+                self.assertEqual(
+                    result.firmware_ids,
+                    pack_firmware.FirmwareIds(
+                        "buccaneer-15709.72.0", "buccaneer-15709.73.0"
+                    ),
+                )
+                self.assertEqual(
+                    osutils.ReadFile(result.filename, mode="rb"),
+                    b"\x00\x00\x00\x00NEW_DATA\x00\x00\x00\x00",
+                )
+
+        # Shorter RW section must fail check_size=True to protect RWSIG tail.
+        err_source = _write_pair("err")
+        with (
+            mock.patch.object(
+                self.packer,
+                "_get_fmap",
+                return_value={"RW_FW": pack_firmware.Section(offset=4, size=8)},
+            ),
+            mock.patch.object(
+                self.packer,
+                "_extract_fmap_section",
+                side_effect=_fake_extract(b"SHORT"),
+            ),
+            self.assertRaisesRegex(
+                pack_firmware.PackError,
+                "different from FMAP RW_FW section size",
+            ),
+        ):
+            self.packer._merge_fpmcu_firmware(
+                err_source, self.packer._create_tmp_dir(), "reef"
+            )
+
+        # Missing both RW_FW and EC_RW raises PackError cleanly.
+        with (
+            mock.patch.object(self.packer, "_get_fmap", return_value={}),
+            self.assertRaisesRegex(
+                pack_firmware.PackError, "Missing RW_FW or EC_RW FMAP section"
+            ),
+        ):
+            self.packer._merge_fpmcu_firmware(
+                err_source, self.packer._create_tmp_dir(), "reef"
+            )
+
+    def test_extract_and_process_local_fpmcu(self):
+        """Verify --local --fpmcu_image/--fpmcu_rw_image packages cleanly."""
+        ap_file = os.path.join(self.tempdir, "ap.bin")
+        fpmcu_ro = os.path.join(self.tempdir, "fpmcu_ro.bin")
+        fpmcu_rw = os.path.join(self.tempdir, "fpmcu_rw.bin")
+        osutils.WriteFile(ap_file, b"ap-data", mode="wb")
+        osutils.WriteFile(fpmcu_ro, b"\x00" * 16, mode="wb")
+        osutils.WriteFile(fpmcu_rw, b"\x11" * 16, mode="wb")
+
+        empty_src = config_parser.ImageUriSource("")
+        firmware = config_parser.FirmwareUpdateInfo(
+            device="reef",
+            base_device="reef",
+            ap_build_target="reef",
+            ec_build_target="reef",
+            ap_image_source=empty_src,
+            ap_rw_image_source=empty_src,
+            ec_image_source=empty_src,
+            ec_rw_image_source=empty_src,
+            ap_image_for_ec_rw_source=empty_src,
+            key_id=None,
+            brand_code=None,
+            have_image=True,
+        )
+        self.packer._tmpdir = self.packer._create_tmp_dir()
+        self.addCleanup(self.packer._remove_tmpdirs)
+        dirname = self.packer._create_tmp_dir()
+        target_dir = self.packer._create_tmp_dir()
+
+        self.packer._args = self.packer.parse_args(
+            [
+                "--local",
+                "-b",
+                ap_file,
+                "--fpmcu_image",
+                fpmcu_ro,
+                "--fpmcu_rw_image",
+                fpmcu_rw,
+            ]
+        )
+        ap_id = "Google_Reef.15709.72.0"
+        ro_id = "buccaneer_v2.0.30480-e5a8f3e0c7"
+        rw_id = "buccaneer_v2.0.31850-84a05ba"
+        fwids_by_path = {
+            ap_file: pack_firmware.FirmwareIds(ap_id, ap_id),
+            fpmcu_ro: pack_firmware.FirmwareIds(ro_id, ro_id),
+            fpmcu_rw: pack_firmware.FirmwareIds(rw_id, rw_id),
+        }
+        fmap = {"RW_FW": pack_firmware.Section(offset=0, size=8)}
+
+        def _fake_extract(_src, _sec, dst):
+            osutils.WriteFile(dst, b"RW_PATCH", mode="wb")
+
+        with (
+            mock.patch.object(
+                self.packer,
+                "_extract_firmware_ids",
+                side_effect=lambda p: fwids_by_path[p],
+            ),
+            mock.patch.object(self.packer, "_get_fmap", return_value=fmap),
+            mock.patch.object(
+                self.packer, "_extract_fmap_section", side_effect=_fake_extract
+            ),
+        ):
+            fw_source = self.packer._extract_firmware(firmware, dirname)
+            self.assertIsNotNone(fw_source.fpmcu)
+            self.assertIsNotNone(fw_source.fpmcu_rw)
+            image_files = self.packer._process_firmware(
+                fw_source, target_dir, "reef", None, "reef", None
+            )
+
+        self.assertIn(pack_firmware.FPMCU, image_files)
+        self.assertEqual(
+            image_files[pack_firmware.FPMCU].firmware_ids,
+            pack_firmware.FirmwareIds(ro_id, rw_id),
+        )
+        self.assertExists(
+            os.path.join(target_dir, "fpmcu-reef.ro-0-0-0.rw-0-0-0.bin")
+        )
+
+        # Non-local mode with CLI flags and empty URIs returns None cleanly.
+        self.packer._args = self.packer.parse_args(
+            ["--fpmcu_image", fpmcu_ro, "--fpmcu_rw_image", fpmcu_rw]
+        )
+        fw_source = self.packer._extract_firmware(firmware, dirname)
+        self.assertIsNone(fw_source.fpmcu)
+        self.assertIsNone(fw_source.fpmcu_rw)
+
+    def test_start_rejects_fpmcu_flags_without_local(self):
+        """Verify --fpmcu_image and --fpmcu_rw_image require --local."""
+        with (
+            mock.patch.object(self.packer, "_ensure_command"),
+            mock.patch.object(os.path, "exists", return_value=True),
+        ):
+            for flag in ("--fpmcu_image", "--fpmcu_rw_image"):
+                with (
+                    self.subTest(flag=flag),
+                    self.assertRaisesRegex(
+                        pack_firmware.PackError, "Cannot use -b/-p/-e with -m"
+                    ),
+                ):
+                    self.packer.start(["-o", self.output, flag, "fpmcu.bin"])
+
 
 if __name__ == "__main__":
     unittest.main(module=__name__)

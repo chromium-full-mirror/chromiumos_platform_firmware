@@ -168,6 +168,7 @@ class FirmwareSource:
         ap_for_ec_rw: ImageSource for the AP firmware containing EC RW.
         ec_component: ImageSource for the EC component manifest.
         fpmcu: ImageSource for the RO FPMCU firmware.
+        fpmcu_rw: ImageSource for the RW FPMCU firmware.
         pdc: ImageSource for the PDC firmware.
     """
 
@@ -178,6 +179,7 @@ class FirmwareSource:
     ap_for_ec_rw: Optional[ImageSource] = None
     ec_component: Optional[ImageSource] = None
     fpmcu: Optional[ImageSource] = None
+    fpmcu_rw: Optional[ImageSource] = None
     pdc: Optional[ImageSource] = None
 
 
@@ -448,6 +450,16 @@ class FirmwarePacker:
             "--ec_rw_image",
             type="str_path",
             help="Path of input Embedded Controller RW firmware image",
+        )
+        parser.add_argument(
+            "--fpmcu_image",
+            type="str_path",
+            help="Path of input FPMCU (Fingerprint) firmware image",
+        )
+        parser.add_argument(
+            "--fpmcu_rw_image",
+            type="str_path",
+            help="Path of input FPMCU RW firmware image",
         )
         parser.add_argument(
             "--pdc_image",
@@ -926,7 +938,13 @@ class FirmwarePacker:
         cmd += ["-p", f"{cbfs_name}:{pdc_fname}"]
         cros_build_lib.dbg_run(cmd, capture_output=True, cwd=self._tmpdir)
 
-    def _merge_ec_file(self, ec_fname, ec_rw_section_fname, check_size=False):
+    def _merge_ec_file(
+        self,
+        ec_fname,
+        ec_rw_section_fname,
+        check_size=False,
+        section_name="EC_RW",
+    ):
         """Merge EC RW section from `ec_rw_section_fname` to `ec_fname`.
 
         Args:
@@ -934,20 +952,21 @@ class FirmwarePacker:
             ec_rw_section_fname: Filename of EC RW FMAP section (either EC_RW or
                 RW_FW).
             check_size: Whether to require the size of `ec_rw_section_fname` to
-                be the same as the EC_RW section of `ec_fname`.
+                be the same as the target FMAP section of `ec_fname`.
+            section_name: Target FMAP section name to overwrite in `ec_fname`.
         """
-        section = self._get_fmap(ec_fname)["EC_RW"]
+        section = self._get_fmap(ec_fname)[section_name]
         ec_rw_size = os.stat(ec_rw_section_fname).st_size
         if check_size:
             if ec_rw_size != section.size:
                 raise PackError(
                     f"New EC RW size {ec_rw_size:#x} is different from FMAP"
-                    f" EC_RW section size {section.size:#x}"
+                    f" {section_name} section size {section.size:#x}"
                 )
         elif ec_rw_size > section.size:
             raise PackError(
                 f"New EC RW size {ec_rw_size:#x} is larger than FMAP"
-                f" EC_RW section size {section.size:#x}"
+                f" {section_name} section size {section.size:#x}"
             )
 
         self._merge_file(
@@ -1228,6 +1247,81 @@ class FirmwarePacker:
             self._verify_ap_rw_cbfs(ap_image.filename, fw_main_a_hash)
 
         return ap_image, ec_image
+
+    def _find_fpmcu_rw_section(self, fname: str) -> str:
+        """Return writable FPMCU FMAP section (`RW_FW` or `EC_RW`)."""
+        fmap = self._get_fmap(fname)
+        section = next((s for s in ("RW_FW", "EC_RW") if s in fmap), None)
+        if not section:
+            raise PackError(f"Missing RW_FW or EC_RW FMAP section in {fname}")
+        return section
+
+    def _merge_fpmcu_firmware(
+        self,
+        fw_source: FirmwareSource,
+        merge_dir: str,
+        build_target: str,
+    ) -> Optional[ImageFile]:
+        """Merge FPMCU RO and RW images into one via FMAP extraction.
+
+        Args:
+            fw_source: Firmware source images.
+            merge_dir: Directory to put the merged image files.
+            build_target: FPMCU build target.
+
+        Returns:
+            Merged FPMCU ImageFile, or None if no FPMCU source is present.
+        """
+        fpmcu = fw_source.fpmcu
+        fpmcu_rw = fw_source.fpmcu_rw
+
+        if not fpmcu:
+            if fpmcu_rw:
+                raise PackError("Need FPMCU (RO) image to merge FPMCU RW")
+            return None
+
+        merged_file = self._copy_file(fpmcu.file, merge_dir, preserve_path=True)
+        ro_fwid = fpmcu.firmware_ids.ro_id if fpmcu.firmware_ids else None
+        rw_fwid = fpmcu.firmware_ids.rw_id if fpmcu.firmware_ids else None
+        local_fallback = (
+            FirmwareVersion(0, 0, 0)
+            if self._args and self._args.local
+            else None
+        )
+        ro_uri_version = fpmcu.uri_version or local_fallback
+        rw_uri_version = ro_uri_version
+
+        if fpmcu_rw:
+            fpmcu_rw_section = os.path.join(self._tmpdir, "fpmcu_rw_section")
+            rw_section = self._find_fpmcu_rw_section(fpmcu_rw.file)
+            self._extract_fmap_section(
+                fpmcu_rw.file, rw_section, fpmcu_rw_section
+            )
+            target_section = self._find_fpmcu_rw_section(merged_file)
+            # RWSIG keeps SIG_RW at the end of RW_FW/EC_RW, so sizes must match.
+            self._merge_ec_file(
+                merged_file,
+                fpmcu_rw_section,
+                check_size=True,
+                section_name=target_section,
+            )
+            if fpmcu_rw.firmware_ids and fpmcu_rw.firmware_ids.rw_id:
+                rw_fwid = fpmcu_rw.firmware_ids.rw_id
+                rw_uri_version = fpmcu_rw.uri_version or local_fallback
+            else:
+                ids = self._extract_firmware_ids(merged_file)
+                rw_fwid = ids.rw_id if ids else None
+            self._copy_timestamp(fpmcu_rw.file, merged_file)
+
+        ro_fallback = str(ro_uri_version) if ro_uri_version else ""
+        rw_fallback = str(rw_uri_version) if rw_uri_version else ro_fallback
+        firmware_ids = FirmwareIds(
+            ro_fwid or ro_fallback, rw_fwid or rw_fallback
+        )
+        uri_versions = FirmwareVersions(ro_uri_version, rw_uri_version)
+        return ImageFile(
+            merged_file, build_target, firmware_ids, uri_versions, None
+        )
 
     @staticmethod
     def _extract_ec_version(fw_id: str) -> Optional[FirmwareVersion]:
@@ -1687,20 +1781,17 @@ class FirmwarePacker:
             ec_target,
             fw_main_a_hash,
         )
+        fpmcu_image = self._merge_fpmcu_firmware(
+            fw_source, merge_dir, fw_name or "fpmcu"
+        )
 
         image_files = {}
         if ap_image:
             image_files[AP] = ap_image
         if ec_image:
             image_files[EC] = ec_image
-        if fw_source.fpmcu:
-            uri_version = fw_source.fpmcu.uri_version
-            image_files[FPMCU] = ImageFile(
-                filename=fw_source.fpmcu.file,
-                build_target=fw_name or "fpmcu",
-                firmware_ids=fw_source.fpmcu.firmware_ids,
-                uri_versions=FirmwareVersions(uri_version, uri_version),
-            )
+        if fpmcu_image:
+            image_files[FPMCU] = fpmcu_image
         self._copy_firmware_files(image_files, target_dir)
         return image_files
 
@@ -1708,7 +1799,7 @@ class FirmwarePacker:
         self,
         build_target: str,
         fname_template: str,
-        source: config_parser.ImageUriSource,
+        source: Optional[config_parser.ImageUriSource],
         dirname: str,
         suffix: str = "",
         fname: str = None,
@@ -1765,7 +1856,7 @@ class FirmwarePacker:
                 ec_config_path,
             )
 
-        if not source.uri:
+        if not source or not source.uri:
             return None
 
         output_path = os.path.join(
@@ -1925,16 +2016,23 @@ class FirmwarePacker:
                     f" {ec_comp_source.uri}\n"
                 )
 
-        fpmcu = (
-            self._extract_file(
+        fpmcu = None
+        if self._args.bundle_fpmcu or self._args.fpmcu_image:
+            fpmcu_source = (
+                firmware.fpmcu_image_source if self._args.bundle_fpmcu else None
+            )
+            fpmcu = self._extract_file(
                 "fpmcu",
-                None,
-                firmware.fpmcu_image_source,
+                self._args.fpmcu_image,
+                fpmcu_source,
                 dirname,
                 fname=FPMCU_IMAGE,
             )
-            if self._args.bundle_fpmcu
-            else None
+        fpmcu_rw = self._extract_file(
+            "fpmcu_rw",
+            self._args.fpmcu_rw_image,
+            None,
+            dirname,
         )
         pdc = self._extract_file(
             "pdc",
@@ -1947,7 +2045,7 @@ class FirmwarePacker:
         )
 
         return FirmwareSource(
-            ap, ap_rw, ec, ec_rw, ap_for_ec_rw, ec_comp, fpmcu, pdc
+            ap, ap_rw, ec, ec_rw, ap_for_ec_rw, ec_comp, fpmcu, fpmcu_rw, pdc
         )
 
     def _check_firmware_ids(
@@ -2288,7 +2386,12 @@ class FirmwarePacker:
             model_details = collections.OrderedDict()
 
             image_args = [args.ap_image, args.ec_image]
-            local_only_args = [*image_args, args.pdc_image]
+            local_only_args = [
+                *image_args,
+                args.fpmcu_image,
+                args.fpmcu_rw_image,
+                args.pdc_image,
+            ]
             if any(local_only_args) and not args.local:
                 raise PackError("Cannot use -b/-p/-e with -m")
             if args.local and not any(image_args):
