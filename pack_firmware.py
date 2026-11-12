@@ -63,6 +63,7 @@ from chromite.lib import osutils
 
 AP = "AP"
 EC = "EC"
+FPMCU = "FPMCU"
 EC_RW_FMAP_SECTION_NAME = "EC_MAIN_A"
 EC_ZEPHYR_RW_FMAP_SECTION_NAME = "ZEPHYR_RW"
 EC_RW_CBFS_NAME = "ecrw"
@@ -128,6 +129,7 @@ class FirmwareVersions:
 
 # File names in firmware tarball
 EC_IMAGE = "ec.bin"
+FPMCU_IMAGE = "fpmcu.bin"
 EC_CONFIG = "ec.config"
 EC_COMPONENT_MANIFEST = "component_manifest.json"
 
@@ -161,7 +163,9 @@ class FirmwareSource:
         ap_rw: ImageSource for the RW AP firmware.
         ec: ImageSource for the RO EC firmware.
         ec_rw: ImageSource for the RW EC firmware.
+        ap_for_ec_rw: ImageSource for the AP firmware containing EC RW.
         ec_component: ImageSource for the EC component manifest.
+        fpmcu: ImageSource for the RO FPMCU firmware.
     """
 
     ap: ImageSource
@@ -170,6 +174,7 @@ class FirmwareSource:
     ec_rw: Optional[ImageSource] = None
     ap_for_ec_rw: Optional[ImageSource] = None
     ec_component: Optional[ImageSource] = None
+    fpmcu: Optional[ImageSource] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -396,6 +401,12 @@ class FirmwarePacker:
             "--lzma_zip",
             action="store_true",
             help="Use LZMA compresssion with zip format.",
+        )
+        parser.add_argument(
+            "--bundle_fpmcu",
+            action="store_true",
+            help="Include config-specified FPMCU firmware in the updater "
+            "payload.",
         )
         parser.add_argument(
             "-i",
@@ -1177,9 +1188,9 @@ class FirmwarePacker:
         Letting V denote [0-9], the expected version regex is "V+.V+.V+"
 
         The expected format is "<board>-VVVVV.VV.V", where "VVVVV.VV.V" comes
-        from ChromeOS build version. Older EC images' FWID (of format
-        "<board>_vV.V.VVVV-<hash>") doesn't contain the ChromeOS version, so
-        None will be returned.
+        from ChromeOS build version. Older EC and FPMCU images' FWID (of
+        format "<board>[_-]vV.V.VVVV-<hash>") doesn't contain the ChromeOS
+        version, so None will be returned.
 
         For example...
             "rex-13579.24.0" becomes (13579, 24, 0).
@@ -1200,7 +1211,9 @@ class FirmwarePacker:
             )
 
         # If CrOS version cannot be extracted, FWID must be of the old format.
-        match = re.fullmatch(r"[\w -]+_v\d+\.\d+\.\d+-\S+", fw_id, flags=flags)
+        match = re.fullmatch(
+            r"[\w -]+[_-]v\d+\.\d+\.\d+-\S+", fw_id, flags=flags
+        )
         if not match:
             raise PackError(f"Malformed EC firmware ID: {fw_id}")
         return None
@@ -1328,6 +1341,17 @@ class FirmwarePacker:
             target_dir=target_dir,
         )
 
+    def _fpmcu_image_output(self, image_file=None, target_dir=None):
+        """Creates output file name for given FPMCU image."""
+        return self._firmware_image_output(
+            "fpmcu",
+            build_target=image_file.build_target,
+            fw_ids=image_file.firmware_ids,
+            uri_versions=image_file.uri_versions,
+            extract_cros_version=self._extract_ec_version,
+            target_dir=target_dir,
+        )
+
     def _ap_image_output(self, image_file=None, target_dir=None):
         """Creates output file name for given AP image.
 
@@ -1375,7 +1399,9 @@ class FirmwarePacker:
         Returns:
             Tuple of (ap_output, ec_output).
         """
-        ap, ec = [image_files.get(label, None) for label in [AP, EC]]
+        ap, ec, fpmcu = [
+            image_files.get(label, None) for label in [AP, EC, FPMCU]
+        ]
         ap_output, ec_output = None, None
         if ap:
             ap_output = self._ap_image_output(ap, target_dir)
@@ -1383,6 +1409,9 @@ class FirmwarePacker:
         if ec:
             ec_output = self._ec_image_output(ec, target_dir)
             self._copy_firmware_file(ec.filename, ec_output)
+        if fpmcu:
+            fpmcu_output = self._fpmcu_image_output(fpmcu, target_dir)
+            self._copy_firmware_file(fpmcu.filename, fpmcu_output)
         return ap_output, ec_output
 
     def _write_versions(self, model, image_files):
@@ -1591,6 +1620,14 @@ class FirmwarePacker:
             image_files[AP] = ap_image
         if ec_image:
             image_files[EC] = ec_image
+        if fw_source.fpmcu:
+            uri_version = fw_source.fpmcu.uri_version
+            image_files[FPMCU] = ImageFile(
+                filename=fw_source.fpmcu.file,
+                build_target=fw_name or "fpmcu",
+                firmware_ids=fw_source.fpmcu.firmware_ids,
+                uri_versions=FirmwareVersions(uri_version, uri_version),
+            )
         self._copy_firmware_files(image_files, target_dir)
         return image_files
 
@@ -1813,7 +1850,21 @@ class FirmwarePacker:
                     f" {ec_comp_source.uri}\n"
                 )
 
-        return FirmwareSource(ap, ap_rw, ec, ec_rw, ap_for_ec_rw, ec_comp)
+        fpmcu = (
+            self._extract_file(
+                "fpmcu",
+                None,
+                firmware.fpmcu_image_source,
+                dirname,
+                fname=FPMCU_IMAGE,
+            )
+            if self._args.bundle_fpmcu
+            else None
+        )
+
+        return FirmwareSource(
+            ap, ap_rw, ec, ec_rw, ap_for_ec_rw, ec_comp, fpmcu
+        )
 
     def _check_firmware_ids(
         self,

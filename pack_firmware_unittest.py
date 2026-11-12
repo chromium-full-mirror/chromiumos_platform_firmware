@@ -18,6 +18,7 @@ import pprint
 import shutil
 import struct
 import sys
+import tarfile
 import types
 from typing import Iterable, List
 import unittest
@@ -487,6 +488,10 @@ class TestUnit(cros_test_lib.MockTempDirTestCase):
         # Old format with multiple hashes.
         self.assertIsNone(
             self.packer._extract_ec_version("geralt_v3.5.119161-ec:dc7985,os"),
+        )
+        # Zephyr EC / FPMCU format with hyphen before vX.Y.Z.
+        self.assertIsNone(
+            self.packer._extract_ec_version("chobienia-v2.0.31850-84a05ba"),
         )
         # New format.
         self.assertEqual(
@@ -1134,6 +1139,159 @@ class TestUnit(cros_test_lib.MockTempDirTestCase):
         self._assert_versions_equal(
             pack_firmware.packer._versions.getvalue(), expected_versions
         )
+
+    def test_process_firmware_with_fpmcu(self):
+        """Verify FPMCU ImageSource is packaged into target_dir and versions."""
+        self.packer._args = self.packer.parse_args(["-q"])
+        self.packer._tmpdir = self.packer._create_tmp_dir()
+        self.addCleanup(self.packer._remove_tmpdirs)
+        target_dir = self.packer._create_tmp_dir()
+        ap_file = os.path.join(self.tempdir, "image.bin")
+        fpmcu_file = os.path.join(self.tempdir, "fpmcu.bin")
+        osutils.WriteFile(ap_file, b"ap-data", mode="wb")
+        osutils.WriteFile(fpmcu_file, b"fpmcu-data", mode="wb")
+
+        uri_ver = pack_firmware.FirmwareVersion(15555, 55, 0)
+        fw_source = pack_firmware.FirmwareSource(
+            ap=pack_firmware.ImageSource(
+                file=ap_file,
+                uri_version=uri_ver,
+                firmware_ids=pack_firmware.FirmwareIds(
+                    "Google_Reef.15555.55.0", "Google_Reef.15555.55.0"
+                ),
+                remote_image_uri_source=None,
+            ),
+            ap_rw=None,
+            ec=None,
+            fpmcu=pack_firmware.ImageSource(
+                file=fpmcu_file,
+                uri_version=uri_ver,
+                firmware_ids=pack_firmware.FirmwareIds(
+                    "buccaneer_v2.0.30480-e5a8f3e0c7",
+                    "buccaneer_v2.0.30481-a1b2c3d4e5",
+                ),
+                remote_image_uri_source=None,
+            ),
+        )
+
+        image_files = self.packer._process_firmware(
+            fw_source, target_dir, "reef", None, "reef", None
+        )
+        self.assertIn(pack_firmware.FPMCU, image_files)
+        expected_fpmcu = os.path.join(
+            target_dir, "fpmcu-reef.ro-15555-55-0.rw-15555-55-0.bin"
+        )
+        self.assertEqual(
+            osutils.ReadFile(expected_fpmcu, mode="rb"), b"fpmcu-data"
+        )
+        self.packer._write_versions("reef", image_files)
+        versions_output = self.packer._versions.getvalue()
+        self.assertIn(
+            "FPMCU version: buccaneer_v2.0.30480-e5a8f3e0c7", versions_output
+        )
+        self.assertIn(
+            "FPMCU (RW) version: buccaneer_v2.0.30481-a1b2c3d4e5",
+            versions_output,
+        )
+
+    def test_extract_firmware_with_fpmcu(self):
+        """Verify _extract_firmware unpacks fpmcu.bin and extracts FWIDs."""
+        self.packer._args = self.packer.parse_args(
+            ["-q", "--imagedir", str(self.tempdir)]
+        )
+        self.packer._tmpdir = self.packer._create_tmp_dir()
+        self.addCleanup(self.packer._remove_tmpdirs)
+
+        fpmcu_payload = os.path.join(self.tempdir, "fpmcu_src.bin")
+        osutils.WriteFile(fpmcu_payload, b"fpmcu-fwid-payload", mode="wb")
+        good_tar = os.path.join(self.tempdir, "Buccaneer_FPMCU.15709.72.0.tbz2")
+        with tarfile.open(good_tar, "w:bz2") as tar:
+            tar.add(fpmcu_payload, arcname="fpmcu.bin")
+        missing_tar = os.path.join(self.tempdir, "Empty_FPMCU.15709.72.0.tbz2")
+        with tarfile.open(missing_tar, "w:bz2") as tar:
+            tar.add(fpmcu_payload, arcname="other.bin")
+
+        empty_src = config_parser.ImageUriSource("")
+        base_kwargs = {
+            "device": "reef",
+            "base_device": "reef",
+            "ap_image_source": empty_src,
+            "ap_rw_image_source": empty_src,
+            "ec_image_source": empty_src,
+            "ec_rw_image_source": empty_src,
+            "ap_image_for_ec_rw_source": empty_src,
+            "ap_build_target": "reef",
+            "ec_build_target": "reef",
+            "key_id": None,
+            "brand_code": None,
+            "have_image": True,
+            "main_rw_a_hash": None,
+        }
+
+        # Populated fpmcu_image_source must be ignored unless --bundle_fpmcu is
+        # explicitly set, preventing accidental FPMCU bundling from configs.
+        populated_info = config_parser.FirmwareUpdateInfo(
+            **base_kwargs,
+            fpmcu_image_source=config_parser.ImageUriSource(
+                "bcs://Buccaneer_FPMCU.15709.72.0.tbz2"
+            ),
+        )
+        default_source = self.packer._extract_firmware(
+            populated_info, self.packer._create_tmp_dir()
+        )
+        self.assertIsNone(default_source.fpmcu)
+
+        # Explicit --bundle_fpmcu extracts fpmcu.bin and reads FWIDs.
+        self.packer._args = self.packer.parse_args(
+            ["-q", "--bundle_fpmcu", "--imagedir", str(self.tempdir)]
+        )
+        expected_ids = pack_firmware.FirmwareIds(
+            "buccaneer_v2.0.30480-e5a8f3e0c7",
+            "buccaneer_v2.0.30480-e5a8f3e0c7",
+        )
+        with mock.patch.object(
+            self.packer,
+            "_extract_firmware_ids",
+            autospec=True,
+            return_value=expected_ids,
+        ) as extract_ids:
+            fw_source = self.packer._extract_firmware(
+                populated_info, self.packer._create_tmp_dir()
+            )
+        extract_ids.assert_called_once()
+        self.assertIsNotNone(fw_source.fpmcu)
+        self.assertEqual(fw_source.fpmcu.firmware_ids, expected_ids)
+        self.assertEqual(
+            fw_source.fpmcu.uri_version,
+            pack_firmware.FirmwareVersion(15709, 72, 0),
+        )
+        self.assertEqual(
+            osutils.ReadFile(fw_source.fpmcu.file, mode="rb"),
+            b"fpmcu-fwid-payload",
+        )
+
+        # Empty fpmcu_image_source returns None cleanly.
+        empty_source = self.packer._extract_firmware(
+            config_parser.FirmwareUpdateInfo(
+                **base_kwargs, fpmcu_image_source=empty_src
+            ),
+            self.packer._create_tmp_dir(),
+        )
+        self.assertIsNone(empty_source.fpmcu)
+
+        # Configured tarball missing fpmcu.bin must fail rather than skip.
+        with self.assertRaisesRegex(
+            pack_firmware.PackError, r"No matched member 'fpmcu\.bin'"
+        ):
+            self.packer._extract_firmware(
+                config_parser.FirmwareUpdateInfo(
+                    **base_kwargs,
+                    fpmcu_image_source=config_parser.ImageUriSource(
+                        "bcs://Empty_FPMCU.15709.72.0.tbz2"
+                    ),
+                ),
+                self.packer._create_tmp_dir(),
+            )
 
 
 if __name__ == "__main__":
