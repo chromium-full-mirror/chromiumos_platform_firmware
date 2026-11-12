@@ -409,6 +409,11 @@ class FirmwarePacker:
             "payload.",
         )
         parser.add_argument(
+            "--build_al_outputs",
+            action="store_true",
+            help="Also emit Android Linux (_al.zip, _al.sh) updater outputs.",
+        )
+        parser.add_argument(
             "-i",
             "--imagedir",
             type="str_path",
@@ -1567,6 +1572,31 @@ class FirmwarePacker:
             print_cmd=self._args.quiet,
             capture_output=self._args.quiet,
         )
+
+        if self._args.build_al_outputs:
+            al_zip = f"{self._args.output}_al.zip"
+            osutils.SafeUnlink(al_zip)
+            cros_build_lib.run(
+                ["zip", "-r", "-X", os.path.abspath(al_zip), "."],
+                cwd=self._basedir,
+                extra_env={"TZ": "UTC"},
+                print_cmd=self._args.quiet,
+                capture_output=self._args.quiet,
+            )
+
+            al_sh = f"{self._args.output}_al.sh"
+            sfx_content = osutils.ReadFile(self._sfx_file)
+            if sfx_content.startswith("#!/bin/sh\n"):
+                sfx_content = (
+                    "#!/system/bin/sh\n" + sfx_content[len("#!/bin/sh\n") :]
+                )
+            osutils.WriteFile(al_sh, sfx_content)
+            os.chmod(al_sh, os.stat(al_sh).st_mode | CHMOD_ALL_EXEC)
+            cros_build_lib.run(
+                ["sh", al_sh, "--repack", self._basedir],
+                print_cmd=self._args.quiet,
+                capture_output=self._args.quiet,
+            )
         if not self._args.quiet:
             for fname in glob.glob(self._base_dir_path("VERSION*")):
                 print(osutils.ReadFile(fname))

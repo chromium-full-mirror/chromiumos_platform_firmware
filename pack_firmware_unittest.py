@@ -1293,6 +1293,65 @@ class TestUnit(cros_test_lib.MockTempDirTestCase):
                 self.packer._create_tmp_dir(),
             )
 
+    def test_build_shellball_al_outputs(self):
+        """Verify --build_al_outputs gates AL zip and /system/bin/sh stub."""
+        self.packer._basedir = self.packer._create_tmp_dir()
+        self.packer._sfx_file = os.path.join(self.tempdir, "sfx.sh")
+        osutils.WriteFile(
+            self.packer._sfx_file,
+            "#!/bin/sh\necho stub\n##CUTHERE##\n",
+        )
+        al_zip = f"{self.output}_al.zip"
+        al_sh = f"{self.output}_al.sh"
+
+        # Default (flag omitted): no AL outputs generated.
+        self.packer._args = self.packer.parse_args(["-q", "-o", self.output])
+        with cros_test_lib.RunCommandMock() as rc:
+            rc.AddCmdResult(partial_mock.ListRegex("--repack"), returncode=0)
+            self.packer._build_shellball()
+            self.assertEqual(rc.call_count, 1)
+        self.assertNotExists(al_zip)
+        self.assertNotExists(al_sh)
+
+        # Enabled (--build_al_outputs): generates AL zip and /system/bin/sh SFX.
+        self.packer._args = self.packer.parse_args(
+            ["-q", "--build_al_outputs", "-o", self.output]
+        )
+        osutils.WriteFile(al_zip, "stale")
+        seen_al_sh_shebang = []
+
+        def _check_repack(cmd, **_kwargs):
+            if cmd[1] == al_sh:
+                seen_al_sh_shebang.append(
+                    osutils.ReadFile(al_sh).splitlines()[0]
+                )
+
+        with cros_test_lib.RunCommandMock() as rc:
+            rc.AddCmdResult(
+                partial_mock.ListRegex("--repack"),
+                side_effect=_check_repack,
+                returncode=0,
+            )
+            rc.AddCmdResult(partial_mock.ListRegex("zip -r -X"), returncode=0)
+            self.packer._build_shellball()
+
+            rc.assertCommandContains(
+                ["zip", "-r", "-X", os.path.abspath(al_zip), "."],
+                cwd=self.packer._basedir,
+                extra_env={"TZ": "UTC"},
+            )
+            rc.assertCommandContains(
+                ["sh", al_sh, "--repack", self.packer._basedir]
+            )
+
+        self.assertNotExists(al_zip)
+        self.assertEqual(seen_al_sh_shebang, ["#!/system/bin/sh"])
+        self.assertEqual(
+            os.stat(al_sh).st_mode & pack_firmware.CHMOD_ALL_EXEC,
+            pack_firmware.CHMOD_ALL_EXEC,
+        )
+        self.packer._remove_tmpdirs()
+
 
 if __name__ == "__main__":
     unittest.main(module=__name__)

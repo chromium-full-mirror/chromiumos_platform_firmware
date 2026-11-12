@@ -21,6 +21,7 @@ import sys
 import tarfile
 import typing
 import unittest
+import zipfile
 
 import pack_firmware
 import pack_firmware_utils
@@ -1069,6 +1070,35 @@ class TestFunctional(cros_test_lib.TempDirTestCase):
             "bcs://Pyro_EC.9042.41.0.tbz2",
         }
         self.assertTrue(expected_uris.issubset(uris))
+
+    def test_al_outputs_disabled_by_default(self):
+        """Verify _al.zip and _al.sh are omitted without --build_al_outputs."""
+        extra_args, _ = self._setup_args()
+        result = self._run_pack_firmware(extra_args)
+        self.assertNotExists(f"{result.outfile}_al.zip")
+        self.assertNotExists(f"{result.outfile}_al.sh")
+
+    def test_al_outputs(self):
+        """Verify --build_al_outputs emits valid _al.zip and _al.sh archives."""
+        extra_args, expected_files = self._setup_args()
+        result = self._run_pack_firmware([*extra_args, "--build_al_outputs"])
+
+        al_zip = f"{result.outfile}_al.zip"
+        al_sh = f"{result.outfile}_al.sh"
+        self.assertExists(al_zip)
+        self.assertExists(al_sh)
+
+        with zipfile.ZipFile(al_zip) as zf:
+            self.assertIsNone(zf.testzip())
+            zip_files = sorted(
+                name for name in zf.namelist() if not name.endswith("/")
+            )
+            self.assertEqual(zip_files, sorted(expected_files))
+
+        al_sh_bytes = osutils.ReadFile(al_sh, mode="rb")
+        self.assertTrue(al_sh_bytes.startswith(b"#!/system/bin/sh\n"))
+        cros_build_lib.run(["unzip", "-t", al_sh], capture_output=True)
+        cros_build_lib.run([SHELL, al_sh, "--manifest"], capture_output=True)
 
 
 if __name__ == "__main__":
