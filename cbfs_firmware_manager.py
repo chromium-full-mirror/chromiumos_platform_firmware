@@ -23,6 +23,7 @@ import tempfile
 
 
 _ECRW_TARGET_NAME = "ecrw"
+_ADB_REMOTE_TMP_DIR = "/data/local/tmp"
 
 _DEFAULT_KEYSET_DIRS = (
     Path("/usr/share/vboot/devkeys"),
@@ -176,6 +177,48 @@ class PayloadManager:
             )
 
 
+class AdbDeviceManager:
+    """Manages adb connection and remote futility operations for AL devices."""
+
+    def __init__(self, serial: str, remote_dir: str = _ADB_REMOTE_TMP_DIR):
+        self.serial = serial
+        self.remote_dir = remote_dir
+
+    def _adb(self, *args: str) -> None:
+        cmd = ["adb", "-s", self.serial, *args]
+        subprocess.check_call(cmd, stdout=subprocess.DEVNULL)
+
+    def _remove_remote(self, remote_path: str) -> None:
+        try:
+            self._adb("shell", "rm", "-f", remote_path)
+        except subprocess.CalledProcessError as e:
+            logging.warning(
+                "Failed to clean up remote temp file %s: %s", remote_path, e
+            )
+
+    def pull_ap_fw(self, local_out: Path) -> None:
+        """Reads AP SPI flash on the DUT and pulls it to `local_out`."""
+        remote_path = f"{self.remote_dir}/apfw.bin"
+        try:
+            logging.info("Reading SPI flash via ADB futility...")
+            self._adb("shell", "futility", "read", remote_path)
+            logging.info("Pulling AP firmware to host...")
+            self._adb("pull", remote_path, str(local_out))
+        finally:
+            self._remove_remote(remote_path)
+
+    def push_and_flash(self, local_fw: Path) -> None:
+        """Pushes `local_fw` to the DUT and flashes it via `futility update`."""
+        remote_path = f"{self.remote_dir}/apfw_mod.bin"
+        try:
+            logging.info("Pushing modified firmware to DUT...")
+            self._adb("push", str(local_fw), remote_path)
+            logging.info("Flashing SPI via ADB futility...")
+            self._adb("shell", "futility", "update", "-i", remote_path)
+        finally:
+            self._remove_remote(remote_path)
+
+
 def get_parser() -> argparse.ArgumentParser:
     """Creates the CLI argument parser."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -201,30 +244,49 @@ def get_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Optional precomputed companion .hash binary file",
     )
-    parser.add_argument(
+    target_group = parser.add_mutually_exclusive_group(required=True)
+    target_group.add_argument(
         "--ap",
         type=Path,
-        required=True,
         help="Local AP firmware image to modify inline",
+    )
+    target_group.add_argument(
+        "--adb-dut",
+        type=str,
+        help="ADB serial to pull SPI, inject payload, and flash back",
     )
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point for local CBFS firmware injection."""
+    """CLI entry point for local or ADB-connected CBFS firmware injection."""
     parser = get_parser()
     opts = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if opts.verbose else logging.INFO)
 
     manager = PayloadManager()
-    manager.inject_cbfs_target(
-        opts.ap,
-        opts.target_name,
-        opts.payload,
-        is_fmap_archive=opts.is_fmap_archive,
-        hash_override=opts.hash_override,
-    )
+    if opts.ap is not None:
+        manager.inject_cbfs_target(
+            opts.ap,
+            opts.target_name,
+            opts.payload,
+            is_fmap_archive=opts.is_fmap_archive,
+            hash_override=opts.hash_override,
+        )
+    else:
+        adb_mgr = AdbDeviceManager(opts.adb_dut)
+        with tempfile.TemporaryDirectory() as td:
+            local_ap = Path(td) / "dut_ap.bin"
+            adb_mgr.pull_ap_fw(local_ap)
+            manager.inject_cbfs_target(
+                local_ap,
+                opts.target_name,
+                opts.payload,
+                is_fmap_archive=opts.is_fmap_archive,
+                hash_override=opts.hash_override,
+            )
+            adb_mgr.push_and_flash(local_ap)
     return 0
 
 

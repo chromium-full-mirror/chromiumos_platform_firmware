@@ -321,5 +321,205 @@ class TestPayloadManager(unittest.TestCase):
             )
 
 
+class TestAdbDeviceManager(unittest.TestCase):
+    """Tests for AdbDeviceManager and --adb-dut CLI flow."""
+
+    @mock.patch("subprocess.check_call")
+    def test_pull_ap_fw_success_and_cleanup(self, mock_subproc):
+        adb_mgr = cbfs_firmware_manager.AdbDeviceManager("SERIAL123")
+        adb_mgr.pull_ap_fw(Path("/tmp/local_ap.bin"))
+
+        self.assertEqual(
+            [call.args[0] for call in mock_subproc.call_args_list],
+            [
+                [
+                    "adb",
+                    "-s",
+                    "SERIAL123",
+                    "shell",
+                    "futility",
+                    "read",
+                    "/data/local/tmp/apfw.bin",
+                ],
+                [
+                    "adb",
+                    "-s",
+                    "SERIAL123",
+                    "pull",
+                    "/data/local/tmp/apfw.bin",
+                    "/tmp/local_ap.bin",
+                ],
+                [
+                    "adb",
+                    "-s",
+                    "SERIAL123",
+                    "shell",
+                    "rm",
+                    "-f",
+                    "/data/local/tmp/apfw.bin",
+                ],
+            ],
+        )
+
+    @mock.patch("subprocess.check_call")
+    def test_push_and_flash_success_and_cleanup(self, mock_subproc):
+        adb_mgr = cbfs_firmware_manager.AdbDeviceManager("SERIAL123")
+        adb_mgr.push_and_flash(Path("/tmp/ap_mod.bin"))
+
+        self.assertEqual(
+            [call.args[0] for call in mock_subproc.call_args_list],
+            [
+                [
+                    "adb",
+                    "-s",
+                    "SERIAL123",
+                    "push",
+                    "/tmp/ap_mod.bin",
+                    "/data/local/tmp/apfw_mod.bin",
+                ],
+                [
+                    "adb",
+                    "-s",
+                    "SERIAL123",
+                    "shell",
+                    "futility",
+                    "update",
+                    "-i",
+                    "/data/local/tmp/apfw_mod.bin",
+                ],
+                [
+                    "adb",
+                    "-s",
+                    "SERIAL123",
+                    "shell",
+                    "rm",
+                    "-f",
+                    "/data/local/tmp/apfw_mod.bin",
+                ],
+            ],
+        )
+
+    @mock.patch("subprocess.check_call")
+    def test_pull_ap_fw_cleans_up_on_read_or_pull_error(self, mock_subproc):
+        for fail_token in ("read", "pull"):
+            with self.subTest(fail_token=fail_token):
+                mock_subproc.reset_mock()
+
+                def _fail(cmd, _tok=fail_token, **_kwargs):
+                    if _tok in cmd:
+                        raise subprocess.CalledProcessError(1, cmd)
+
+                mock_subproc.side_effect = _fail
+                adb_mgr = cbfs_firmware_manager.AdbDeviceManager("SERIAL123")
+                with self.assertRaises(subprocess.CalledProcessError):
+                    adb_mgr.pull_ap_fw(Path("/tmp/local_ap.bin"))
+
+                self.assertEqual(
+                    mock_subproc.call_args_list[-1].args[0],
+                    [
+                        "adb",
+                        "-s",
+                        "SERIAL123",
+                        "shell",
+                        "rm",
+                        "-f",
+                        "/data/local/tmp/apfw.bin",
+                    ],
+                )
+
+    @mock.patch("subprocess.check_call")
+    def test_push_and_flash_cleans_up_on_push_or_update_error(
+        self, mock_subproc
+    ):
+        for fail_token in ("push", "update"):
+            with self.subTest(fail_token=fail_token):
+                mock_subproc.reset_mock()
+
+                def _fail(cmd, _tok=fail_token, **_kwargs):
+                    if _tok in cmd:
+                        raise subprocess.CalledProcessError(1, cmd)
+
+                mock_subproc.side_effect = _fail
+                adb_mgr = cbfs_firmware_manager.AdbDeviceManager("SERIAL123")
+                with self.assertRaises(subprocess.CalledProcessError):
+                    adb_mgr.push_and_flash(Path("/tmp/ap_mod.bin"))
+
+                self.assertEqual(
+                    mock_subproc.call_args_list[-1].args[0],
+                    [
+                        "adb",
+                        "-s",
+                        "SERIAL123",
+                        "shell",
+                        "rm",
+                        "-f",
+                        "/data/local/tmp/apfw_mod.bin",
+                    ],
+                )
+
+    @mock.patch("subprocess.check_call")
+    def test_cleanup_failure_does_not_mask_primary_error(self, mock_subproc):
+        def _fail_both(cmd, **_kwargs):
+            if "pull" in cmd:
+                raise subprocess.CalledProcessError(2, cmd)
+            if "rm" in cmd:
+                raise subprocess.CalledProcessError(9, cmd)
+
+        mock_subproc.side_effect = _fail_both
+        adb_mgr = cbfs_firmware_manager.AdbDeviceManager("SERIAL123")
+        with self.assertRaises(subprocess.CalledProcessError) as ctx:
+            adb_mgr.pull_ap_fw(Path("/tmp/local_ap.bin"))
+        self.assertEqual(ctx.exception.returncode, 2)
+
+    def test_main_with_adb_dut_and_mutual_exclusion(self):
+        with self.assertRaises(SystemExit) as cm:
+            cbfs_firmware_manager.main(
+                [
+                    "--target-name",
+                    "ecrw",
+                    "--payload",
+                    "ec.bin",
+                    "--ap",
+                    "ap.bin",
+                    "--adb-dut",
+                    "SERIAL123",
+                ]
+            )
+        self.assertEqual(cm.exception.code, 2)
+
+        with (
+            mock.patch("cbfs_firmware_manager.PayloadManager") as mock_mgr_cls,
+            mock.patch(
+                "cbfs_firmware_manager.AdbDeviceManager"
+            ) as mock_adb_cls,
+        ):
+            ret = cbfs_firmware_manager.main(
+                [
+                    "--target-name",
+                    "ecrw",
+                    "--payload",
+                    "ec.bin",
+                    "--is-fmap-archive",
+                    "--adb-dut",
+                    "SERIAL123",
+                ]
+            )
+            self.assertEqual(ret, 0)
+
+        mock_adb_cls.assert_called_once_with("SERIAL123")
+        mock_adb = mock_adb_cls.return_value
+        mock_adb.pull_ap_fw.assert_called_once()
+        local_ap = mock_adb.pull_ap_fw.call_args.args[0]
+        mock_mgr = mock_mgr_cls.return_value
+        mock_mgr.inject_cbfs_target.assert_called_once_with(
+            local_ap,
+            "ecrw",
+            Path("ec.bin"),
+            is_fmap_archive=True,
+            hash_override=None,
+        )
+        mock_adb.push_and_flash.assert_called_once_with(local_ap)
+
+
 if __name__ == "__main__":
     unittest.main()
